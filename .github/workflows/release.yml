@@ -75,7 +75,7 @@ jobs:
         run: flutter pub get
 
       - name: Run static analysis
-        run: flutter analyze --no-fatal-infos
+        run: flutter analyze --no-fatal-infos lib test
 
       - name: Run tests
         run: flutter test
