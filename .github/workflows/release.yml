@@ -1,0 +1,295 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.0.0). Leave empty to use pubspec.yaml version.'
+        required: false
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FLUTTER_CHANNEL: stable
+  APP_NAME: taarak
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Quality Gate: analyze & run tests before spending runner minutes
+  # ---------------------------------------------------------------------------
+  verify:
+    name: Verify (Analyze & Test)
+    runs-on: ubuntu-latest
+    outputs:
+      version_name: ${{ steps.version.outputs.version_name }}
+      build_number: ${{ steps.version.outputs.build_number }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            VERSION_NAME="${TAG#v}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+            VERSION_NAME="${TAG#v}"
+          else
+            PUBSPEC_VER=$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d'+' -f1)
+            VERSION_NAME="${PUBSPEC_VER:-1.0.0}"
+            TAG="v${VERSION_NAME}"
+          fi
+          # Strip any pre-release suffix (e.g. 1.0.0-beta.1 -> 1.0.0) for --build-name compatibility
+          BUILD_NAME="${VERSION_NAME%%-*}"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${BUILD_NAME}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ env.FLUTTER_CHANNEL }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Run static analysis
+        run: flutter analyze
+
+      - name: Run tests
+        run: flutter test
+
+  # ---------------------------------------------------------------------------
+  # 2. Android (APK + AAB)
+  # ---------------------------------------------------------------------------
+  build-android:
+    name: Build Android
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ env.FLUTTER_CHANNEL }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Android APK
+        run: |
+          flutter build apk --release \
+            --build-name=${{ needs.verify.outputs.version_name }} \
+            --build-number=${{ needs.verify.outputs.build_number }} \
+            --dart-define=GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}
+
+      - name: Build Android App Bundle (AAB)
+        run: |
+          flutter build appbundle --release \
+            --build-name=${{ needs.verify.outputs.version_name }} \
+            --build-number=${{ needs.verify.outputs.build_number }} \
+            --dart-define=GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}
+
+      - name: Package Android artifacts
+        run: |
+          mkdir -p release-artifacts
+          cp build/app/outputs/flutter-apk/app-release.apk \
+            "release-artifacts/${{ env.APP_NAME }}-${{ needs.verify.outputs.release_tag }}-android.apk"
+          cp build/app/outputs/bundle/release/app-release.aab \
+            "release-artifacts/${{ env.APP_NAME }}-${{ needs.verify.outputs.release_tag }}-android.aab"
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 3. Linux (x64 tar.gz)
+  # ---------------------------------------------------------------------------
+  build-linux:
+    name: Build Linux
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev liblzma-dev libstdc++-12-dev \
+            libsecret-1-dev libjsoncpp-dev
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ env.FLUTTER_CHANNEL }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Linux release
+        run: |
+          flutter build linux --release \
+            --build-name=${{ needs.verify.outputs.version_name }} \
+            --build-number=${{ needs.verify.outputs.build_number }} \
+            --dart-define=GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}
+
+      - name: Package Linux artifact
+        run: |
+          mkdir -p release-artifacts
+          tar -czvf "release-artifacts/${{ env.APP_NAME }}-${{ needs.verify.outputs.release_tag }}-linux-x64.tar.gz" \
+            -C build/linux/x64/release/bundle .
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 4. Windows (x64 zip)
+  # ---------------------------------------------------------------------------
+  build-windows:
+    name: Build Windows
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ env.FLUTTER_CHANNEL }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Windows release
+        shell: pwsh
+        run: |
+          flutter build windows --release `
+            --build-name=${{ needs.verify.outputs.version_name }} `
+            --build-number=${{ needs.verify.outputs.build_number }} `
+            --dart-define="GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}"
+
+      - name: Package Windows artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Compress-Archive `
+            -Path "build/windows/x64/runner/Release/*" `
+            -DestinationPath "release-artifacts/${{ env.APP_NAME }}-${{ needs.verify.outputs.release_tag }}-windows-x64.zip"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 5. iOS (unsigned IPA)
+  # ---------------------------------------------------------------------------
+  build-ios:
+    name: Build iOS
+    needs: verify
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ env.FLUTTER_CHANNEL }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build iOS release (unsigned)
+        run: |
+          flutter build ios --release --no-codesign \
+            --build-name=${{ needs.verify.outputs.version_name }} \
+            --build-number=${{ needs.verify.outputs.build_number }} \
+            --dart-define=GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}
+
+      - name: Package iOS unsigned IPA
+        run: |
+          mkdir -p release-artifacts Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          zip -ry -q "release-artifacts/${{ env.APP_NAME }}-${{ needs.verify.outputs.release_tag }}-ios-unsigned.ipa" Payload
+
+      - name: Upload iOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ios
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 6. Publish GitHub Release
+  # ---------------------------------------------------------------------------
+  release:
+    name: Create GitHub Release
+    needs: [verify, build-android, build-linux, build-windows, build-ios]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: artifacts
+        run: |
+          sha256sum * > checksums.sha256
+          cat checksums.sha256
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.verify.outputs.release_tag }}
+          name: "Taarak ${{ needs.verify.outputs.release_tag }}"
+          prerelease: ${{ inputs.prerelease == true }}
+          generate_release_notes: true
+          files: artifacts/*
